@@ -1,0 +1,84 @@
+name: Russian FOSS test release
+
+on:
+  push:
+    branches: [android/ru-release-ci]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ru-foss-test-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'Butac2099/librepods' && github.ref == 'refs/heads/android/ru-release-ci'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: v1.0.4-ru-test1
+      APK_NAME: LibrePods-FOSS-1.0.4-ru-RU-debug.apk
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: '21'
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools platforms;android-37.0 build-tools;36.0.0 ndk;30.0.14904198 cmake;3.22.1
+
+      - name: Build signed FOSS debug APK
+        working-directory: android
+        run: ./gradlew '-Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m' --max-workers=2 :app:assembleFossDebug
+
+      - name: Verify the signature and package the APK
+        run: |
+          cp "android/app/build/outputs/apk/foss/debug/app-foss-debug.apk" "$RUNNER_TEMP/$APK_NAME"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$RUNNER_TEMP/$APK_NAME"
+
+      - name: Publish and verify the test release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apk="$RUNNER_TEMP/$APK_NAME"
+          release_title="LibrePods FOSS 1.0.4 Russian localization test 1"
+          checksum=$(sha256sum "$apk" | cut -d ' ' -f 1)
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<NOTES
+          LibrePods FOSS 1.0.4 test build with Russian localization. This APK uses an Android debug signature and requires Android 13 or later.
+
+          SHA-256: $checksum
+
+          Source: https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA
+          NOTES
+
+          release_state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .draft")
+          if [[ "$release_state" == true ]]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --tag "$TAG" --target "$GITHUB_SHA" \
+              --title "$release_title" --notes-file "$notes" --prerelease --latest=false
+            gh release upload "$TAG" "$apk" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --tag "$TAG" --draft=false --prerelease --latest=false
+          elif [[ -z "$release_state" ]]; then
+            gh release create "$TAG" "$apk" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "$release_title" --notes-file "$notes" --prerelease --latest=false
+          fi
+
+          url=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            --jq ".assets[] | select(.name == \"$APK_NAME\" and .state == \"uploaded\") | .browser_download_url")
+          curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
+            "$url" --output "$RUNNER_TEMP/downloaded.apk"
+          if [[ "$release_state" != false ]]; then
+            cmp "$apk" "$RUNNER_TEMP/downloaded.apk"
+          fi
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$RUNNER_TEMP/downloaded.apk"
+          printf '[Download the signed FOSS APK](%s)\n' "$url" >> "$GITHUB_STEP_SUMMARY"
